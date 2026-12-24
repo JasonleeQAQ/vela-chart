@@ -1,0 +1,68 @@
+name: release
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['README.md']
+  schedule:
+    - cron: '23 19 * * *' # 北京时间每天 03:23
+  workflow_dispatch:
+permissions:
+  contents: write
+  packages: write
+concurrency: release
+env:
+  IMAGE: ghcr.io/jasonleeqaq/vela-chart
+jobs:
+  release:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with: { node-version: lts/* }
+      - name: 检查新版本
+        id: check
+        run: |
+          npm install --no-audit --no-fund @luxalgo/vela@latest @luxalgo/vela-pinets@latest pinets@latest mysql2@latest
+          docker pull -q node:lts-alpine
+          docker inspect --format '{{index .RepoDigests 0}}' node:lts-alpine > base.digest
+          git add package.json package-lock.json base.digest
+          if git diff --cached --quiet; then echo "updated=false"; else echo "updated=true"; fi >> "$GITHUB_OUTPUT"
+          git diff --cached --stat
+      - name: 构建并测试行情
+        if: github.event_name != 'schedule' || steps.check.outputs.updated == 'true'
+        run: |
+          node test/bitget.live.ts
+          docker build --build-arg BASE="$(cat base.digest)" -t "$IMAGE:latest" .
+      - name: 用真实镜像和临时数据库跑浏览器测试
+        if: github.event_name != 'schedule' || steps.check.outputs.updated == 'true'
+        run: |
+          docker network create t
+          docker run -d --name db --network t -e MYSQL_ROOT_PASSWORD=ci -e MYSQL_DATABASE=vela -e MYSQL_USER=vela -e MYSQL_PASSWORD=ci mysql:8.4
+          for i in $(seq 60); do docker exec db mysql -h127.0.0.1 -uvela -pci vela -e 'select 1' >/dev/null 2>&1 && break; sleep 2; done
+          CA=$(docker exec db cat /var/lib/mysql/ca.pem | base64 -w0)
+          docker run -d --name app --network t --read-only --cap-drop ALL -p 127.0.0.1:18095:8080             -e APP_PASSWORD=ci-only -e SESSION_SECRET=ci-only -e DB_HOST=db -e DB_NAME=vela -e DB_USER=vela -e DB_PASSWORD=ci -e DB_CA_B64="$CA" "$IMAGE:latest"
+          for i in $(seq 30); do curl -sf http://127.0.0.1:18095/api/health && break; sleep 1; done
+          pip install --quiet --break-system-packages playwright
+          python3 -m playwright install --with-deps chromium
+          BASE=http://127.0.0.1:18095 APP_PASSWORD=ci-only SHOT="$RUNNER_TEMP" timeout 300 python3 test/e2e.py
+      - name: 失败日志
+        if: failure()
+        run: docker logs app || true
+      - name: 发布镜像
+        if: github.event_name != 'schedule' || steps.check.outputs.updated == 'true'
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          TAG=$(date -u +%Y%m%d-%H%M)
+          docker tag "$IMAGE:latest" "$IMAGE:$TAG"
+          docker push "$IMAGE:$TAG"
+          docker push "$IMAGE:latest"
+      - name: 记录已发布版本
+        if: steps.check.outputs.updated == 'true'
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "自动升级依赖"
+          git push
